@@ -79,12 +79,16 @@ namespace BGADLL
             };
         }
 
-        private static bool _haglundInitialized = false;
+        private static volatile bool _haglundInitialized = false;
         private static readonly object _haglundInitLock = new object();
 
-        // Thread-index pool for concurrent Haglund DDS calls (indices 0-7)
-        private static readonly System.Collections.Concurrent.BlockingCollection<int> _threadIndexPool =
-            new System.Collections.Concurrent.BlockingCollection<int>(new System.Collections.Concurrent.ConcurrentQueue<int>(Enumerable.Range(0, 8)));
+        // Thread-index pool for concurrent Haglund DDS calls. At most MaxThreadIndexes
+        // indices, and only those the loaded DDS accepts: see UsableThreadIndexes().
+        private const int MaxThreadIndexes = 8;
+        private static System.Collections.Concurrent.BlockingCollection<int> _threadIndexPool;
+
+        // DDS's "Thread index is not 0 .. maximum" error code.
+        private const int ReturnThreadIndex = -15;
 
         // A failed Haglund solve is scored as 0 tricks, which silently skews every
         // PIMC average (an old Linux libdds.so rejected thread indexes 1-7 with -15
@@ -121,9 +125,54 @@ namespace BGADLL
             lock (_haglundInitLock)
             {
                 if (_haglundInitialized) return;
-                Dds.Native.SetMaxThreads(8);
+                Dds.Native.SetMaxThreads(MaxThreadIndexes);
+                _threadIndexPool = new System.Collections.Concurrent.BlockingCollection<int>(
+                    new System.Collections.Concurrent.ConcurrentQueue<int>(UsableThreadIndexes()));
                 _haglundInitialized = true;
             }
+        }
+
+        /// <summary>
+        /// The thread indices 0..MaxThreadIndexes-1 that the loaded DDS accepts.
+        /// </summary>
+        /// <remarks>
+        /// Which indices are valid depends on the DDS build, so it is asked rather than
+        /// assumed. Current DDS ignores thrId, and every index works. DDS 3.0.0 builds before
+        /// 15eb56fd reject an index at or above their thread count: the core count, or just 1
+        /// on the earliest. A rejected solve returns -15 and was scored as 0 tricks, so on a
+        /// 4-core machine half of PIMC's samples counted as 0 tricks. GetDDSInfo's NoOfThreads
+        /// cannot be used instead: current DDS reports 1 there although it accepts any index.
+        /// Each index is tried once on a one-card ending.
+        /// </remarks>
+        private static List<int> UsableThreadIndexes()
+        {
+            var usable = new List<int>();
+            for (int index = 0; index < MaxThreadIndexes; index++)
+            {
+                var deal = new Dds.DealPbn
+                {
+                    Trump = 4,      // notrump
+                    First = 0,      // North leads
+                    CurrentTrickSuit = new int[3],
+                    CurrentTrickRank = new int[3],
+                    RemainCards = "N:A... K... Q... J...",
+                };
+                var ft = NewFutureTricks();
+                int result = Dds.Native.SolveBoardPBN(deal, -1, 1, 1, ref ft, index);
+                if (result == ReturnThreadIndex)
+                    continue;
+                if (result != 1)
+                    ReportDdsError("thread index probe", result, index);
+                usable.Add(index);
+            }
+            if (usable.Count == 0)
+            {
+                // Nothing accepted: keep index 0 so solves still run and report their errors.
+                usable.Add(0);
+            }
+            if (usable.Count < MaxThreadIndexes)
+                Console.Error.WriteLine($"BGADLL DDS: this DDS accepts {usable.Count} of {MaxThreadIndexes} thread indices; at most {usable.Count} solves run at once");
+            return usable;
         }
 
         // ===== State =====
