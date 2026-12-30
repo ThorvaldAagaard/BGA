@@ -722,7 +722,7 @@ namespace BGADLL
                                 int tricks = dds.Tricks(card);
                                 try
                                 {
-                                    output.AddTricksWithWeight(card, (byte)tricks, tricks, pos);
+                                    output.AddTricksWithWeight(card, (byte)tricks, 1.0, pos);
 
                                     if (tricks > 1)
                                     {
